@@ -2,6 +2,7 @@ import os
 import time
 import shutil
 import zipfile
+import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -18,7 +19,6 @@ from src.xml_parser import (
     to_long_path,
 )
 from src.sequence import analyze_sequences
-from src.exporter import generate_txt_report
 from src.excel_report import generate_excel_report
 
 def get_adjacent_month_bounds(year_int: int, month_int: int):
@@ -441,79 +441,80 @@ class CollectorEngine:
         else:
             self._log("Auditoria final: Todas as numerações estão contínuas ou regularizadas por Inutilização!")
 
-        # 7. Gravação / Organização e Geração do ZIP
+        # 7. Gravação / Organização e Geração do ZIP + Relatório Excel único
         dest_dir = Path(self.destination_path)
         dest_dir.mkdir(parents=True, exist_ok=True)
 
-        search_params = {
-            "cnpjs_str": ", ".join(sorted(self.cnpjs_set)) if self.cnpjs_set else "Todos (Sem restrição)",
-            "data_ini": f"01/{self.target_month}/{self.target_year}",
-            "data_fim": f"Fim de {self.target_month}/{self.target_year} (Autorização SEFAZ)",
-            "modelos_str": "NF-e (55) e NFC-e (65)" if (self.filter_nfe and self.filter_nfce) else ("NF-e (55)" if self.filter_nfe else "NFC-e (65)")
-        }
-
-        txt_report_content = generate_txt_report(matched_notes, inut_records_found, final_audit, search_params)
-
         primeiro_cnpj = sorted(self.cnpjs_set)[0] if self.cnpjs_set else "XMLs"
         excel_file_path = None
-        if matched_notes or inut_records_found:
-            excel_name = f"Relatorio_Coleta_{primeiro_cnpj}_{self.target_year}_{self.target_month}.xlsx"
-            excel_file_path = dest_dir / excel_name
-            counter_xls = 1
-            while excel_file_path.exists():
-                excel_file_path = dest_dir / f"Relatorio_Coleta_{primeiro_cnpj}_{self.target_year}_{self.target_month}_{counter_xls}.xlsx"
-                counter_xls += 1
-            self._log("Gerando relatório Excel...")
-            generate_excel_report(
-                notes=matched_notes,
-                inut_records=inut_records_found,
-                audit_list=final_audit,
-                output_file=excel_file_path,
-                total_xml_read=scanned_count,
-                duplicates_removed=duplicates_removed,
-            )
-            self._log(f"Relatório Excel gerado em: {excel_file_path.name}")
-
         zip_file_path = None
-        if self.generate_zip and (matched_notes or inut_records_found):
-            zip_name = f"XML_Fiscal_{primeiro_cnpj}_{self.target_year}_{self.target_month}.zip"
-            zip_file_path = dest_dir / zip_name
 
-            counter = 1
-            while zip_file_path.exists():
-                zip_file_path = dest_dir / f"XML_Fiscal_{primeiro_cnpj}_{self.target_year}_{self.target_month}_{counter}.zip"
-                counter += 1
+        if matched_notes or inut_records_found:
+            if self.generate_zip:
+                zip_name = f"XML_Fiscal_{primeiro_cnpj}_{self.target_year}_{self.target_month}.zip"
+                zip_file_path = dest_dir / zip_name
 
-            self._log(f"Gerando pacote ZIP com {len(matched_notes)} notas e {len(inut_records_found)} inutilizações...")
-            with zipfile.ZipFile(zip_file_path, "w", zipfile.ZIP_DEFLATED) as zipf:
-                # 1. Relatórios dentro do ZIP
-                zipf.writestr("relatorio_coleta.txt", txt_report_content.encode("utf-8"))
-                if excel_file_path and excel_file_path.exists():
-                    zipf.write(excel_file_path, arcname="relatorio_coleta.xlsx")
+                counter = 1
+                while zip_file_path.exists():
+                    zip_file_path = dest_dir / f"XML_Fiscal_{primeiro_cnpj}_{self.target_year}_{self.target_month}_{counter}.zip"
+                    counter += 1
 
-                # 2. XMLs de notas fiscais (todos diretamente na pasta Arquivos)
-                for note in matched_notes:
-                    if self.is_cancelled():
-                        break
-                    src_file = note["path"]
-                    inner_path = f"Arquivos/{src_file.name}"
-                    try:
-                        zipf.write(to_long_path(src_file), arcname=inner_path)
-                    except OSError as exc:
-                        self._log(f"Aviso: não foi possível adicionar ao ZIP ({src_file.name}): {exc}")
+                self._log(f"Gerando pacote ZIP com {len(matched_notes)} notas e {len(inut_records_found)} inutilizações...")
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    tmp_excel_path = Path(tmp_dir) / "relatorio_coleta.xlsx"
+                    self._log("Gerando relatório Excel...")
+                    generate_excel_report(
+                        notes=matched_notes,
+                        inut_records=inut_records_found,
+                        audit_list=final_audit,
+                        output_file=tmp_excel_path,
+                        total_xml_read=scanned_count,
+                        duplicates_removed=duplicates_removed,
+                    )
 
-                # 3. XMLs de Inutilizações (também na pasta Arquivos)
-                for inut in inut_records_found:
-                    if self.is_cancelled():
-                        break
-                    src_file = inut["path"]
-                    inner_path = f"Arquivos/{src_file.name}"
-                    try:
-                        zipf.write(to_long_path(src_file), arcname=inner_path)
-                    except OSError as exc:
-                        self._log(f"Aviso: não foi possível adicionar inutilização ao ZIP ({src_file.name}): {exc}")
+                    with zipfile.ZipFile(zip_file_path, "w", zipfile.ZIP_DEFLATED) as zipf:
+                        zipf.write(tmp_excel_path, arcname="relatorio_coleta.xlsx")
 
-            self._log("Pacote ZIP gerado com sucesso!")
+                        # XMLs de notas fiscais (todos diretamente na pasta Arquivos)
+                        for note in matched_notes:
+                            if self.is_cancelled():
+                                break
+                            src_file = note["path"]
+                            inner_path = f"Arquivos/{src_file.name}"
+                            try:
+                                zipf.write(to_long_path(src_file), arcname=inner_path)
+                            except OSError as exc:
+                                self._log(f"Aviso: não foi possível adicionar ao ZIP ({src_file.name}): {exc}")
+
+                        # XMLs de Inutilizações (também na pasta Arquivos)
+                        for inut in inut_records_found:
+                            if self.is_cancelled():
+                                break
+                            src_file = inut["path"]
+                            inner_path = f"Arquivos/{src_file.name}"
+                            try:
+                                zipf.write(to_long_path(src_file), arcname=inner_path)
+                            except OSError as exc:
+                                self._log(f"Aviso: não foi possível adicionar inutilização ao ZIP ({src_file.name}): {exc}")
+
+                self._log("Pacote ZIP gerado com sucesso!")
+            else:
+                excel_name = f"Relatorio_Coleta_{primeiro_cnpj}_{self.target_year}_{self.target_month}.xlsx"
+                excel_file_path = dest_dir / excel_name
+                counter_xls = 1
+                while excel_file_path.exists():
+                    excel_file_path = dest_dir / f"Relatorio_Coleta_{primeiro_cnpj}_{self.target_year}_{self.target_month}_{counter_xls}.xlsx"
+                    counter_xls += 1
+                self._log("Gerando relatório Excel...")
+                generate_excel_report(
+                    notes=matched_notes,
+                    inut_records=inut_records_found,
+                    audit_list=final_audit,
+                    output_file=excel_file_path,
+                    total_xml_read=scanned_count,
+                    duplicates_removed=duplicates_removed,
+                )
+                self._log(f"Relatório Excel gerado em: {excel_file_path.name}")
 
         self._report_progress(scanned_count, len(matched_notes) + len(inut_records_found), "Processo Concluído.")
 

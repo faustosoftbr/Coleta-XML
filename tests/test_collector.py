@@ -144,10 +144,18 @@ class TestAuthorizationDateCollector(unittest.TestCase):
             tem_nota_101 = any(ch_nov in n for n in xmls)
             self.assertTrue(tem_nota_101, "A nota 101 (autorizada em 31/10) deveria estar presente no ZIP!")
 
-            txt = zf.read("relatorio_coleta.txt").decode("utf-8")
-            self.assertIn("EMISSÃO", txt)
-            self.assertIn("AUTORIZAÇÃO", txt)
-            self.assertIn("31/10/2026 23:30", txt)
+            self.assertNotIn("relatorio_coleta.txt", namelist)
+            self.assertIn("relatorio_coleta.xlsx", namelist)
+
+            import io
+            import openpyxl
+            wb = openpyxl.load_workbook(io.BytesIO(zf.read("relatorio_coleta.xlsx")))
+            self.assertEqual(wb.sheetnames, ["XMLs", "Quebras", "Resumo"])
+            headers = [c.value for c in wb["XMLs"][1]]
+            self.assertIn("Data Autorização", headers)
+            self.assertIn("Hora Autorização", headers)
+            datas_aut = [wb["XMLs"].cell(r, headers.index("Data Autorização") + 1).value for r in (2, 3)]
+            self.assertIn("31/10/2026", datas_aut)
 
 if __name__ == "__main__":
     unittest.main()
